@@ -167,6 +167,84 @@ end
     end
 end
 
+@testset "sandbox-written trees" begin
+    # sandboxes can leave symlinks pointing anywhere on the host in the trees we walk
+    victim = mktempdir()
+    secret = joinpath(victim, "secret")
+    write(secret, "secret")
+    chmod(secret, 0o600)
+    mkdir(joinpath(victim, "Project"))      # looks like a compilecache package directory
+    write(joinpath(victim, "Project", "notes.txt"), "notes")
+    mkdir(joinpath(victim, "abcd"))         # looks like a package slug directory
+    write(joinpath(victim, "abcd", "file"), "file")
+    snapshot(dir) = sort!([relpath(joinpath(root, entry), dir)
+                           for (root, dirs, files) in walkdir(dir) for entry in [dirs; files]])
+    victim_snapshot = snapshot(victim)
+    mkfifo(path) = @test ccall(:mkfifo, Cint, (Cstring, Base.Cmode_t), path, 0o600) == 0
+
+    mktempdir() do dir
+        mkdir(joinpath(dir, "sub"))
+        write(joinpath(dir, "sub", "file"), "")
+        chmod(joinpath(dir, "sub", "file"), 0o600)
+        symlink(secret, joinpath(dir, "sub", "link"))
+        symlink(victim, joinpath(dir, "dirlink"))
+        PkgEval.chmod_recursive(dir, 0o777)
+        @test filemode(joinpath(dir, "sub", "file")) & 0o777 == 0o777
+        @test filemode(secret) & 0o777 == 0o600
+    end
+
+    mktempdir() do cache
+        mkpath(joinpath(cache, "v1.12", "Example"))
+        write(joinpath(cache, "v1.12", "Example", "abc_def.ji"), "")
+        symlink(victim, joinpath(cache, "v1.13"))
+        symlink(victim, joinpath(cache, "v1.12", "Project"))
+        symlink(secret, joinpath(cache, "v1.12", "Example", "secret.ji"))
+        PkgEval.verify_compilecache(cache; show_status=false)
+        @test readdir(cache) == ["v1.12"]
+        @test readdir(joinpath(cache, "v1.12")) == ["Example"]
+        @test readdir(joinpath(cache, "v1.12", "Example")) == ["abc_def.ji"]
+    end
+
+    mktempdir() do packages
+        registry = mktempdir()
+        write(joinpath(registry, "Registry.toml"), """
+            name = "Empty"
+            uuid = "0b2c4d6e-8f10-4a2b-9c3d-5e6f7a8b9c0d"
+            repo = "https://example.com/Empty.git"
+            [packages]
+            """)
+        symlink(victim, joinpath(packages, "Evil"))
+        mkdir(joinpath(packages, "Example"))
+        symlink(joinpath(victim, "abcd"), joinpath(packages, "Example", "abcd"))
+        PkgEval.remove_uncacheable_packages(registry, packages; show_status=false)
+        @test readdir(packages) == ["Example"]
+        @test isempty(readdir(joinpath(packages, "Example")))
+    end
+
+    mktempdir() do artifacts
+        symlink(victim, joinpath(artifacts, bytes2hex(rand(UInt8, 20))))
+        PkgEval.verify_artifacts(artifacts; show_status=false)
+        @test isempty(readdir(artifacts))
+    end
+
+    mktempdir() do src
+        mkpath(joinpath(src, "v1.12", "Example"))
+        write(joinpath(src, "v1.12", "Example", "abc_def.ji"), "cache")
+        symlink(secret, joinpath(src, "v1.12", "Example", "secret.ji"))
+        symlink(victim, joinpath(src, "v1.13"))
+        mkfifo(joinpath(src, "fifo"))
+        dst = joinpath(mktempdir(), "compiled")
+        mkpath(joinpath(dst, "stale"))
+        PkgEval.cp_sandbox_tree(src, dst)
+        @test snapshot(dst) == ["v1.12", joinpath("v1.12", "Example"),
+                                joinpath("v1.12", "Example", "abc_def.ji")]
+        @test read(joinpath(dst, "v1.12", "Example", "abc_def.ji"), String) == "cache"
+    end
+
+    @test snapshot(victim) == victim_snapshot
+    @test read(secret, String) == "secret"
+end
+
 @testset "Sandbox" begin
     # smoke test
     cfg = Configuration(xvfb=false)
@@ -305,8 +383,22 @@ end
 
 @testset "package-controlled output" begin
     # the package under evaluation can write to the directory through which the evaluation
-    # script reports its results, but nothing it writes there may run on the host
+    # script reports its results, and to the trees the host verifies, caches and exports
+    # afterwards. nothing it writes there may run on the host, or make the host touch
+    # files outside of those trees.
     marker = joinpath(mktempdir(), "marker")
+    victim = mktempdir()
+    secret = joinpath(victim, "secret")
+    write(secret, "secret")
+    chmod(secret, 0o600)
+    mkdir(joinpath(victim, "Project"))      # looks like a compilecache package directory
+    write(joinpath(victim, "Project", "notes.txt"), "notes")
+    mkdir(joinpath(victim, "abcd"))         # looks like a package slug directory
+    write(joinpath(victim, "abcd", "file"), "file")
+    snapshot(dir) = sort!([relpath(joinpath(root, entry), dir)
+                           for (root, dirs, files) in walkdir(dir) for entry in [dirs; files]])
+    victim_snapshot = snapshot(victim)
+
     mktempdir() do dir
         write(joinpath(dir, "Project.toml"), """
             name = "OutputWriter"
@@ -316,17 +408,29 @@ end
         write(joinpath(dir, "src", "OutputWriter.jl"), "module OutputWriter end")
         mkdir(joinpath(dir, "test"))
         code = "(touch($(repr(marker))); :test)"
-        write(joinpath(dir, "test", "runtests.jl"), "write(\"/output/goal\", $(repr(code)))")
+        depot = joinpath(config.home, ".julia")
+        write(joinpath(dir, "test", "runtests.jl"), """
+            write("/output/goal", $(repr(code)))
+            symlink($(repr(secret)), "/output/seal_graph.toml")
+            symlink($(repr(secret)), joinpath($(repr(config.home)), "secret"))
+            symlink($(repr(victim)), joinpath($(repr(depot)), "compiled", "v9.9"))
+            symlink($(repr(victim)), joinpath($(repr(depot)), "packages", "Victim"))
+            """)
         run(`$(git()) -C $dir init --quiet`)
         run(`$(git()) -C $dir add .`)
         run(`$(git()) -C $dir -c user.name=PkgEval -c user.email=pkgeval@localhost
                               commit --quiet -m "Initial commit"`)
 
         pkg = Package(; name="OutputWriter", url="/package")
-        result = PkgEval.evaluate_package(config, pkg; echo=true,
+        export_dir = mktempdir()
+        result = PkgEval.evaluate_package(config, pkg; echo=true, export_dir,
                                           mounts=Dict("/package:ro" => dir))
         @test result.status === :test
         @test !ispath(marker)
+        @test snapshot(victim) == victim_snapshot
+        @test filemode(secret) & 0o777 == 0o600
+        @test !any(islink, joinpath.(export_dir, snapshot(export_dir)))
+        @test !ispath(joinpath(export_dir, "seal_graph.toml"))
     end
 end
 

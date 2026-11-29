@@ -325,6 +325,9 @@ end
 
 
 # A version of `chmod()` that hides all of its errors.
+#
+# This is used on trees the sandbox wrote, so symlinks are skipped: `chmod` follows them,
+# and they may point anywhere on the host.
 function chmod_recursive(root::String, perms)
     files = String[]
     try
@@ -337,14 +340,36 @@ function chmod_recursive(root::String, perms)
     for f in files
         path = joinpath(root, f)
         try
+            st = lstat(path)
+            islink(st) && continue
             chmod(path, perms)
-            if isdir(path) && !islink(path)
+            if isdir(st)
                 chmod_recursive(path, perms)
             end
         catch e
             if !isa(e, Base.IOError)
                 rethrow(e)
             end
+        end
+    end
+end
+
+# Copy the directory tree `src`, which the sandbox wrote, to `dst`, replacing whatever is
+# there. Only directories and regular files are copied: a symlink may point anywhere on the
+# host, and whoever reads `dst` would follow it.
+function cp_sandbox_tree(src::String, dst::String)
+    rm(dst; force=true, recursive=true)
+    mkpath(dst)
+    for entry in readdir(src)
+        from = joinpath(src, entry)
+        to = joinpath(dst, entry)
+        st = lstat(from)
+        if isdir(st)
+            cp_sandbox_tree(from, to)
+        elseif isfile(st)
+            cp(from, to)
+        else
+            @debug "Not copying '$from', which is neither a directory nor a regular file"
         end
     end
 end

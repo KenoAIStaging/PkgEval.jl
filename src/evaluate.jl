@@ -599,7 +599,9 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
                 bucket = ENV["PKGEVAL_RR_BUCKET"]
                 unixtime = round(Int, datetime2unix(now()))
                 trace_unique_name = "$(pkg.name)-$(unixtime).tar.zst"
-                if isfile(trace)
+                # the package can write to /output too: only upload a regular file, not a
+                # symlink (which would resolve on the host, uploading whatever it points to)
+                if isfile(lstat(trace))
                     run(`$(s5cmd()) --log error cp -acl public-read $trace s3://$(bucket)/$(trace_unique_name)`)
                     rr_log *= "Uploaded rr trace to https://s3.amazonaws.com/$(bucket)/$(trace_unique_name)"
                 else
@@ -615,15 +617,17 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
         end
 
         # hand the produced compilecache (and the resolved dependency graph the
-        # seal script wrote to /output) to the caller before the workdir goes away
+        # seal script wrote to /output) to the caller before the workdir goes away.
+        # the package wrote these too, so don't hand over symlinks: the caller
+        # would follow them on the host
         if export_dir !== nothing
             upper_depot = joinpath(workdir, "upper", "home", "pkgeval", ".julia")
             exported_compilecache = joinpath(upper_depot, "compiled")
-            isdir(exported_compilecache) &&
-                cp(exported_compilecache, joinpath(export_dir, "compiled"); force=true)
+            isdir(lstat(exported_compilecache)) &&
+                cp_sandbox_tree(exported_compilecache, joinpath(export_dir, "compiled"))
             for extra in ("seal_graph.toml", "seal_keys.toml")
                 file = joinpath(output_dir, extra)
-                isfile(file) && cp(file, joinpath(export_dir, extra); force=true)
+                isfile(lstat(file)) && cp(file, joinpath(export_dir, extra); force=true)
             end
         end
 
@@ -777,6 +781,11 @@ function is_hasheable(path)
     end
 end
 
+# The caches verified below were (partly) written by sandboxes, so they are only walked
+# through real directories: `isdir` and `isfile` follow symlinks, which may point anywhere
+# on the host, and what they find gets removed. Symlinks are removed themselves instead
+# (`rm` does not follow them).
+
 function verify_artifacts(artifacts; show_status::Bool=true)
     removals = []
     removals_lock = ReentrantLock()
@@ -787,7 +796,7 @@ function verify_artifacts(artifacts; show_status::Bool=true)
         path = joinpath(artifacts, entry)
 
         tree_hash = tryparse(Base.SHA1, entry)
-        if tree_hash === nothing
+        if tree_hash === nothing || !isdir(lstat(path))
             # remove directory entries that do not look like a valid artifact
             @debug "An invalid artifact was found: $entry"
             push!(removals, path)
@@ -835,7 +844,7 @@ function verify_compilecache(compilecache; show_status::Bool=true)
     version_paths = String[]
     for version in readdir(compilecache)
         path = joinpath(compilecache, version)
-        if isdir(path) && contains(version, r"^v\d+\.\d+$")
+        if isdir(lstat(path)) && contains(version, r"^v\d+\.\d+$")
             push!(version_paths, path)
         else
             @debug "A broken version directory was found: $path"
@@ -847,7 +856,7 @@ function verify_compilecache(compilecache; show_status::Bool=true)
     package_paths = String[]
     for version_path in version_paths, package in readdir(version_path)
         path = joinpath(version_path, package)
-        if isdir(path)
+        if isdir(lstat(path))
             push!(package_paths, path)
         else
             @debug "A broken package directory was found: $path"
@@ -859,7 +868,7 @@ function verify_compilecache(compilecache; show_status::Bool=true)
     for package_path in package_paths
         for file in readdir(package_path)
             path = joinpath(package_path, file)
-            if !isfile(path) || !endswith(file, r"\.(ji|so)"i)
+            if !isfile(lstat(path)) || !endswith(file, r"\.(ji|so)"i)
                 @debug "A broken file was found: $path"
                 push!(removals, path)
             end
@@ -883,7 +892,7 @@ function remove_uncacheable_packages(registry, package_dir; show_status::Bool=tr
     packages = String[]
     for package in readdir(package_dir)
         path = joinpath(package_dir, package)
-        if isdir(path)
+        if isdir(lstat(path))
             push!(packages, package)
         else
             @debug "A broken package entry was found: $path"
@@ -896,7 +905,7 @@ function remove_uncacheable_packages(registry, package_dir; show_status::Bool=tr
     for package in packages, slug in readdir(joinpath(package_dir, package))
         path = joinpath(package_dir, package, slug)
         tree_hash = lookup_package_slug(registry, package, slug)
-        if isdir(path) && 4 <= length(slug) <= 5 && tree_hash !== nothing
+        if isdir(lstat(path)) && 4 <= length(slug) <= 5 && tree_hash !== nothing
             push!(jobs, (path, package, tree_hash))
         else
             @debug "A broken slug directory was found: $path"
