@@ -257,6 +257,62 @@ end
     end
 end
 
+# a directory a sandbox could link to from the caches it writes: it looks like a
+# compilecache package directory and like a package slug directory, so that verifying
+# the caches through such a link would remove what is in it
+function make_victim()
+    victim = mktempdir()
+    write(joinpath(victim, "secret"), "secret")
+    mkdir(joinpath(victim, "Project"))
+    write(joinpath(victim, "Project", "notes.txt"), "notes")
+    mkdir(joinpath(victim, "abcd"))
+    write(joinpath(victim, "abcd", "file"), "file")
+    return victim
+end
+tree(dir) = sort!([relpath(joinpath(root, entry), dir)
+                   for (root, dirs, files) in walkdir(dir) for entry in [dirs; files]])
+
+@testset "verifying sandbox-written caches" begin
+    victim = make_victim()
+    victim_tree = tree(victim)
+
+    mktempdir() do cache
+        mkpath(joinpath(cache, "v1.12", "Example"))
+        write(joinpath(cache, "v1.12", "Example", "abc_def.ji"), "")
+        symlink(victim, joinpath(cache, "v1.13"))
+        symlink(victim, joinpath(cache, "v1.12", "Project"))
+        symlink(joinpath(victim, "secret"), joinpath(cache, "v1.12", "Example", "secret.ji"))
+        PkgEval.verify_compilecache(cache; show_status=false)
+        @test readdir(cache) == ["v1.12"]
+        @test readdir(joinpath(cache, "v1.12")) == ["Example"]
+        @test readdir(joinpath(cache, "v1.12", "Example")) == ["abc_def.ji"]
+    end
+
+    mktempdir() do packages
+        registry = mktempdir()
+        write(joinpath(registry, "Registry.toml"), """
+            name = "Empty"
+            uuid = "0b2c4d6e-8f10-4a2b-9c3d-5e6f7a8b9c0d"
+            repo = "https://example.com/Empty.git"
+            [packages]
+            """)
+        symlink(victim, joinpath(packages, "Victim"))
+        mkdir(joinpath(packages, "Example"))
+        symlink(joinpath(victim, "abcd"), joinpath(packages, "Example", "abcd"))
+        PkgEval.remove_uncacheable_packages(registry, packages; show_status=false)
+        @test readdir(packages) == ["Example"]
+        @test isempty(readdir(joinpath(packages, "Example")))
+    end
+
+    mktempdir() do artifacts
+        symlink(victim, joinpath(artifacts, bytes2hex(rand(UInt8, 20))))
+        PkgEval.verify_artifacts(artifacts; show_status=false)
+        @test isempty(readdir(artifacts))
+    end
+
+    @test tree(victim) == victim_tree
+end
+
 @testset "Sandbox" begin
     # smoke test
     cfg = Configuration(xvfb=false)
@@ -470,6 +526,40 @@ end
         @test !("seal_keys.toml" in exported)
         @test any(endswith("written.ji"), exported)
         @test !any(endswith("planted.ji"), exported)
+    end
+end
+
+@testset "package-controlled caches" begin
+    # the package can leave symbolic links in the depot's caches, which the host verifies
+    # (removing what looks wrong) before caching them. the host may not follow those links
+    victim = make_victim()
+    victim_tree = tree(victim)
+    mktempdir() do dir
+        write(joinpath(dir, "Project.toml"), """
+            name = "LinkPlanter"
+            uuid = "7e3a9c42-1d5b-4f86-a0c7-2b8e6d4f1a93"
+            """)
+        mkdir(joinpath(dir, "src"))
+        write(joinpath(dir, "src", "LinkPlanter.jl"), "module LinkPlanter end")
+        mkdir(joinpath(dir, "test"))
+        depot = joinpath(config.home, ".julia")
+        write(joinpath(dir, "test", "runtests.jl"), """
+            for link in (joinpath($(repr(depot)), "compiled", "v9.9"),
+                         joinpath($(repr(depot)), "packages", "Victim"))
+                rm(link; force=true)
+                symlink($(repr(victim)), link)
+            end
+            """)
+        run(`$(git()) -C $dir init --quiet`)
+        run(`$(git()) -C $dir add .`)
+        run(`$(git()) -C $dir -c user.name=PkgEval -c user.email=pkgeval@localhost
+                              commit --quiet -m "Initial commit"`)
+
+        pkg = Package(; name="LinkPlanter", url="/package")
+        result = PkgEval.evaluate_package(config, pkg; echo=true,
+                                          mounts=Dict("/package:ro" => dir))
+        @test result.status === :test
+        @test tree(victim) == victim_tree
     end
 end
 
